@@ -1,0 +1,127 @@
+name: Rigwell macOS package signing
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag in scottconverse/rigwell (e.g. v0.5.2)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: macos-15
+    timeout-minutes: 160
+    steps:
+      - name: Validate required secrets
+        env:
+          MACOS_CERT_APP_P12_BASE64: ${{ secrets.MACOS_CERT_APP_P12_BASE64 }}
+          MACOS_CERT_INSTALLER_P12_BASE64: ${{ secrets.MACOS_CERT_INSTALLER_P12_BASE64 }}
+          MACOS_CERT_P12_PASSWORD: ${{ secrets.MACOS_CERT_P12_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_API_KEY_P8_BASE64: ${{ secrets.APPLE_API_KEY_P8_BASE64 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          for var in \
+            MACOS_CERT_APP_P12_BASE64 \
+            MACOS_CERT_INSTALLER_P12_BASE64 \
+            MACOS_CERT_P12_PASSWORD \
+            APPLE_TEAM_ID \
+            APPLE_API_KEY_P8_BASE64 \
+            APPLE_API_KEY_ID \
+            APPLE_API_ISSUER_ID; do
+            if [ -z "${!var:-}" ]; then
+              echo "ERROR: Required secret $var is empty or unavailable." >&2
+              exit 1
+            fi
+          done
+          echo "All required signing secrets are present."
+
+      - name: Checkout signing repo
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Checkout Rigwell source at tag
+        uses: actions/checkout@v4
+        with:
+          repository: scottconverse/rigwell
+          ref: refs/tags/${{ inputs.tag }}
+          path: source
+          persist-credentials: false
+          fetch-depth: 1
+          sparse-checkout: |
+            /*
+            !/evidence/
+          sparse-checkout-cone-mode: false
+
+      - name: Setup Bun 1.4.4
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
+
+      - name: Setup Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Build unsigned Rigwell.app
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: |
+          set -euo pipefail
+          cd source
+          bun install --frozen-lockfile
+          cd desktop
+          npm ci
+          test -d node_modules/electron/dist/Electron.app/Contents/MacOS || node node_modules/electron/install.js
+          bun run package:mac
+          ls -la release
+          test -d release/mac-arm64/Rigwell.app
+
+      - name: Derive package metadata
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          VERSION="${INPUT_TAG#v}"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "artifact_name=Rigwell-${VERSION}-arm64-signed" >> "$GITHUB_OUTPUT"
+          echo "pkg_name=Rigwell-${VERSION}-arm64.pkg" >> "$GITHUB_OUTPUT"
+
+      - name: Sign, package, notarize, and staple .pkg
+        env:
+          TAG: ${{ inputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          APP_BUNDLE: ${{ github.workspace }}/source/desktop/release/mac-arm64/Rigwell.app
+          ENTITLEMENTS: ${{ github.workspace }}/entitlements.mac.plist
+          SIGNED_DIR: ${{ runner.temp }}/signed
+          MACOS_CERT_APP_P12_BASE64: ${{ secrets.MACOS_CERT_APP_P12_BASE64 }}
+          MACOS_CERT_INSTALLER_P12_BASE64: ${{ secrets.MACOS_CERT_INSTALLER_P12_BASE64 }}
+          MACOS_CERT_P12_PASSWORD: ${{ secrets.MACOS_CERT_P12_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_API_KEY_P8_BASE64: ${{ secrets.APPLE_API_KEY_P8_BASE64 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: bash sign-macos.sh
+
+      - name: Upload signed package
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.meta.outputs.artifact_name }}
+          path: |
+            ${{ runner.temp }}/signed/${{ steps.meta.outputs.pkg_name }}
+            ${{ runner.temp }}/signed/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 60
+
+      - name: Cleanup temp signing artifacts
+        if: always()
+        run: |
+          rm -rf "${RUNNER_TEMP}/rigwell-sign."* || true
